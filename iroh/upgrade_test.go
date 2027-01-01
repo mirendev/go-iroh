@@ -179,3 +179,80 @@ func TestRelayToDirectUpgradeAfterLateCandidate(t *testing.T) {
 		})
 	}
 }
+
+// A second connection to a peer that is already direct over another
+// connection must still punch its own way off the relay: the peer-wide
+// selection says nothing about this connection's paths.
+func TestRelayToDirectUpgradeSecondConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	srv := newEchoRelayServer(t)
+	relayURL := srv.url(t)
+	mode := relay.ModeCustom(relay.MapFromURLs(relayURL))
+	const alpn = "upgrade-test/0"
+	loopback := netip.MustParseAddrPort("127.0.0.1:0")
+	server, err := Bind(ctx, WithALPNs(alpn), WithRelayMode(mode), WithBindAddr(loopback))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Shutdown(ctx)
+	client, err := Bind(ctx, WithRelayMode(mode), WithBindAddr(loopback))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(ctx)
+	if err := server.Online(ctx); err != nil {
+		t.Fatalf("server online: %v", err)
+	}
+	if err := client.Online(ctx); err != nil {
+		t.Fatalf("client online: %v", err)
+	}
+	go func() {
+		for {
+			conn, err := server.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func() { <-conn.Context().Done() }()
+		}
+	}()
+
+	addr := netaddr.NewEndpointAddr(server.ID()).WithRelayURL(relayURL)
+	direct := func(conn *Conn) bool {
+		for _, p := range conn.Paths() {
+			if !p.Relayed && p.HasAddr && p.Validated {
+				return true
+			}
+		}
+		return false
+	}
+	waitDirect := func(name string, conn *Conn) {
+		t.Helper()
+		start := time.Now()
+		for deadline := start.Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			if direct(conn) {
+				t.Logf("%s direct after %v", name, time.Since(start).Round(100*time.Millisecond))
+				return
+			}
+		}
+		for _, p := range conn.Paths() {
+			t.Logf("%s path: relayed=%v addr=%v validated=%v selected=%v", name, p.Relayed, p.Addr, p.Validated, p.Selected)
+		}
+		t.Fatalf("%s never got a direct path", name)
+	}
+
+	first, err := client.Connect(ctx, addr, alpn)
+	if err != nil {
+		t.Fatalf("first connect: %v", err)
+	}
+	defer first.CloseWithError(0, "")
+	waitDirect("first", first)
+
+	second, err := client.Connect(ctx, addr, alpn)
+	if err != nil {
+		t.Fatalf("second connect: %v", err)
+	}
+	defer second.CloseWithError(0, "")
+	waitDirect("second", second)
+}
