@@ -93,3 +93,72 @@ func TestRelayToDirectUpgrade(t *testing.T) {
 	}
 	t.Fatal("relay-only connection never migrated to a selected direct path")
 }
+
+// A server that advertises an unreachable pinned address first (a container
+// IP) and its reachable address later must still upgrade promptly: the new
+// candidate starts another round instead of waiting for the 60s tick.
+func TestRelayToDirectUpgradeAfterUnreachableCandidate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	srv := newEchoRelayServer(t)
+	relayURL := srv.url(t)
+	mode := relay.ModeCustom(relay.MapFromURLs(relayURL))
+	const alpn = "upgrade-test/0"
+
+	// Bound to the unspecified address, the server has no direct candidate
+	// until one is pinned.
+	server, err := Bind(ctx, WithALPNs(alpn), WithRelayMode(mode), WithBindAddr(netip.MustParseAddrPort("0.0.0.0:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Shutdown(ctx)
+	port := server.LocalAddr().Port()
+	server.AddExternalAddr(netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), port))
+
+	client, err := Bind(ctx, WithRelayMode(mode), WithBindAddr(netip.MustParseAddrPort("127.0.0.1:0")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Shutdown(ctx)
+	if err := server.Online(ctx); err != nil {
+		t.Fatalf("server online: %v", err)
+	}
+	if err := client.Online(ctx); err != nil {
+		t.Fatalf("client online: %v", err)
+	}
+	go func() {
+		conn, err := server.Accept(ctx)
+		if err != nil {
+			return
+		}
+		<-conn.Context().Done()
+	}()
+
+	conn, err := client.Connect(ctx, netaddr.NewEndpointAddr(server.ID()).WithRelayURL(relayURL), alpn)
+	if err != nil {
+		t.Fatalf("relay connect: %v", err)
+	}
+	defer conn.CloseWithError(0, "")
+
+	// Let the first round run against the unreachable candidate alone, then
+	// discover the reachable one, as a net report would.
+	time.Sleep(2 * time.Second)
+	server.AddExternalAddr(netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port))
+
+	deadline := time.Now().Add(30 * time.Second)
+	start := time.Now()
+	for time.Now().Before(deadline) {
+		for _, p := range conn.Paths() {
+			if !p.Relayed && p.Selected && p.HasAddr && p.Validated {
+				t.Logf("direct path selected %v after the reachable candidate: %v", time.Since(start).Round(time.Second), p.Addr)
+				return
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	for _, p := range conn.Paths() {
+		t.Logf("path: relayed=%v addr=%v validated=%v selected=%v", p.Relayed, p.Addr, p.Validated, p.Selected)
+	}
+	t.Fatal("never upgraded after the reachable candidate arrived")
+}

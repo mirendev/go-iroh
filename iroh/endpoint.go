@@ -2207,13 +2207,53 @@ func (e *Endpoint) registerConn(remote key.EndpointID, qc *quic.Conn, remoteAddr
 	go func() {
 		select {
 		case <-qc.NATTraversalRemoteAddrsReady():
-			if actor.TriggerHolepunchConn(adapter) == nil {
-				actor.NotifyHolepunched()
-			}
 		case <-qc.Context().Done():
+			return
 		}
+		punchOnNewRemoteCandidates(qc.Context(), actor, adapter, qc.NATTraversalAddresses)
 	}()
 	return actor, adapter
+}
+
+// remoteCandidatePoll is how often a relayed connection rechecks the peer's
+// NAT traversal candidates for ones the last round did not try.
+const remoteCandidatePoll = time.Second
+
+// punchOnNewRemoteCandidates runs a NAT traversal round now, and again each
+// time the peer advertises candidates the previous round did not have, until a
+// direct path is selected or the upgrade tick takes over. A server often
+// advertises a pinned address (such as a container IP) at once and its
+// public, net-report-discovered address seconds later; a single round on the
+// first ADD_ADDRESS would try only the pinned one and leave the connection on
+// the relay until the next upgrade tick.
+func punchOnNewRemoteCandidates(ctx context.Context, actor *socket.RemoteStateActor, conn socket.Connection, remote func() ([]netip.AddrPort, error)) {
+	deadline := time.NewTimer(socket.UpgradeInterval)
+	defer deadline.Stop()
+	poll := time.NewTicker(remoteCandidatePoll)
+	defer poll.Stop()
+	var tried []netip.AddrPort
+	for {
+		if sel, ok := actor.SelectedPath(); ok && sel.Kind() == socket.AddrIP {
+			return
+		}
+		addrs, err := remote()
+		if err != nil {
+			return
+		}
+		if slices.ContainsFunc(addrs, func(a netip.AddrPort) bool { return !slices.Contains(tried, a) }) {
+			tried = addrs
+			if actor.TriggerHolepunchConn(conn) == nil {
+				actor.NotifyHolepunched()
+			}
+		}
+		select {
+		case <-poll.C:
+		case <-deadline.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func (e *Endpoint) connStableID(qc *quic.Conn) uint64 {
