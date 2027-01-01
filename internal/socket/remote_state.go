@@ -1122,6 +1122,14 @@ func (a *RemoteStateActor) MultipathPaths() []PathInfo {
 	return paths
 }
 
+// LocalNATTraversalAddresses returns the local candidates this actor
+// advertises, the set a hole-punch round on its connections starts with.
+func (a *RemoteStateActor) LocalNATTraversalAddresses() []netip.AddrPort {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]netip.AddrPort(nil), a.localNAT...)
+}
+
 // NATTraversalAddresses returns the remote QNT ADD_ADDRESS set observed on
 // active qng connections. Duplicate addresses are removed in first-seen order.
 func (a *RemoteStateActor) NATTraversalAddresses() ([]netip.AddrPort, error) {

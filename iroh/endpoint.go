@@ -2207,13 +2207,69 @@ func (e *Endpoint) registerConn(remote key.EndpointID, qc *quic.Conn, remoteAddr
 	go func() {
 		select {
 		case <-qc.NATTraversalRemoteAddrsReady():
-			if actor.TriggerHolepunchConn(adapter) == nil {
-				actor.NotifyHolepunched()
-			}
 		case <-qc.Context().Done():
+			return
 		}
+		punchOnNewCandidates(qc.Context(), actor, adapter, qc.NATTraversalAddresses)
 	}()
 	return actor, adapter
+}
+
+// candidatePoll is how often a relayed connection rechecks both sides' NAT
+// traversal candidates for ones the last round did not have.
+const candidatePoll = time.Second
+
+// punchOnNewCandidates runs a NAT traversal round now, and again each time
+// either side has candidates the previous round did not, until conn has a
+// validated direct path or the upgrade tick takes over. A single round on the
+// first ADD_ADDRESS misses addresses learned later: a freshly bound client has
+// none of its own until its net report finishes, and a server often
+// advertises a pinned address (such as a container IP) at once and its public
+// address seconds later. Either left the connection on the relay for a
+// minute.
+//
+// Local candidates come from the actor, whose set is the one a round starts
+// with; with none there is nothing to punch from, so no round is attempted.
+// Directness is judged from conn's own paths: another connection to the same
+// peer being direct says nothing about this one, and the upgrade tick skips a
+// peer whose selected path is already direct.
+func punchOnNewCandidates(ctx context.Context, actor *socket.RemoteStateActor, conn socket.Connection, remote func() ([]netip.AddrPort, error)) {
+	deadline := time.NewTimer(socket.UpgradeInterval)
+	defer deadline.Stop()
+	poll := time.NewTicker(candidatePoll)
+	defer poll.Stop()
+	var triedLocal, triedRemote []netip.AddrPort
+	untried := func(addrs, tried []netip.AddrPort) bool {
+		return slices.ContainsFunc(addrs, func(a netip.AddrPort) bool { return !slices.Contains(tried, a) })
+	}
+	direct := func() bool {
+		return slices.ContainsFunc(actor.PathInfos(conn), func(p socket.PathInfo) bool {
+			return p.Validated && p.HasAddr && p.Addr.Kind() == socket.AddrIP
+		})
+	}
+	for {
+		if direct() {
+			return
+		}
+		remoteAddrs, err := remote()
+		if err != nil {
+			return
+		}
+		localAddrs := actor.LocalNATTraversalAddresses()
+		if len(localAddrs) > 0 && len(remoteAddrs) > 0 && (untried(remoteAddrs, triedRemote) || untried(localAddrs, triedLocal)) {
+			if actor.TriggerHolepunchConn(conn) == nil {
+				triedLocal, triedRemote = localAddrs, remoteAddrs
+				actor.NotifyHolepunched()
+			}
+		}
+		select {
+		case <-poll.C:
+		case <-deadline.C:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func (e *Endpoint) connStableID(qc *quic.Conn) uint64 {
