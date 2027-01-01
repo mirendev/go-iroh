@@ -2210,39 +2210,46 @@ func (e *Endpoint) registerConn(remote key.EndpointID, qc *quic.Conn, remoteAddr
 		case <-qc.Context().Done():
 			return
 		}
-		punchOnNewRemoteCandidates(qc.Context(), actor, adapter, qc.NATTraversalAddresses)
+		punchOnNewCandidates(qc.Context(), actor, adapter, e.localNATTraversalCandidates, qc.NATTraversalAddresses)
 	}()
 	return actor, adapter
 }
 
-// remoteCandidatePoll is how often a relayed connection rechecks the peer's
-// NAT traversal candidates for ones the last round did not try.
-const remoteCandidatePoll = time.Second
+// candidatePoll is how often a relayed connection rechecks both sides' NAT
+// traversal candidates for ones the last round did not have.
+const candidatePoll = time.Second
 
-// punchOnNewRemoteCandidates runs a NAT traversal round now, and again each
-// time the peer advertises candidates the previous round did not have, until a
-// direct path is selected or the upgrade tick takes over. A server often
-// advertises a pinned address (such as a container IP) at once and its
-// public, net-report-discovered address seconds later; a single round on the
-// first ADD_ADDRESS would try only the pinned one and leave the connection on
-// the relay until the next upgrade tick.
-func punchOnNewRemoteCandidates(ctx context.Context, actor *socket.RemoteStateActor, conn socket.Connection, remote func() ([]netip.AddrPort, error)) {
+// punchOnNewCandidates runs a NAT traversal round now, and again each time
+// either side has candidates the previous round did not, until a direct path
+// is selected or the upgrade tick takes over. A single round on the first
+// ADD_ADDRESS misses addresses learned later: a freshly bound client has none
+// of its own until its net report finishes, and a server often advertises a
+// pinned address (such as a container IP) at once and its public address
+// seconds later. Either left the connection on the relay for a minute.
+func punchOnNewCandidates(ctx context.Context, actor *socket.RemoteStateActor, conn socket.Connection, local func() []netip.AddrPort, remote func() ([]netip.AddrPort, error)) {
 	deadline := time.NewTimer(socket.UpgradeInterval)
 	defer deadline.Stop()
-	poll := time.NewTicker(remoteCandidatePoll)
+	poll := time.NewTicker(candidatePoll)
 	defer poll.Stop()
-	var tried []netip.AddrPort
+	var triedLocal, triedRemote []netip.AddrPort
+	untried := func(addrs, tried []netip.AddrPort) bool {
+		return slices.ContainsFunc(addrs, func(a netip.AddrPort) bool { return !slices.Contains(tried, a) })
+	}
 	for {
 		if sel, ok := actor.SelectedPath(); ok && sel.Kind() == socket.AddrIP {
 			return
 		}
-		addrs, err := remote()
+		remoteAddrs, err := remote()
 		if err != nil {
 			return
 		}
-		if slices.ContainsFunc(addrs, func(a netip.AddrPort) bool { return !slices.Contains(tried, a) }) {
-			tried = addrs
+		localAddrs := local()
+		// Only a round that started counts as tried: one refused for lack
+		// of candidates (the actor may not have the newest local ones yet)
+		// retries on the next poll.
+		if untried(remoteAddrs, triedRemote) || untried(localAddrs, triedLocal) {
 			if actor.TriggerHolepunchConn(conn) == nil {
+				triedLocal, triedRemote = localAddrs, remoteAddrs
 				actor.NotifyHolepunched()
 			}
 		}
